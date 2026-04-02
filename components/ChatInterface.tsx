@@ -4,6 +4,38 @@ import { useState, useRef, useEffect, useCallback } from "react";
 import Message from "./Message";
 import { ChatMessage } from "@/lib/types";
 
+// Web Speech API types
+interface SpeechRecognitionEvent extends Event {
+  results: SpeechRecognitionResultList;
+}
+interface SpeechRecognitionResultList {
+  length: number;
+  [index: number]: SpeechRecognitionResult;
+}
+interface SpeechRecognitionResult {
+  isFinal: boolean;
+  [index: number]: SpeechRecognitionAlternative;
+}
+interface SpeechRecognitionAlternative {
+  transcript: string;
+}
+interface SpeechRecognition extends EventTarget {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((event: SpeechRecognitionEvent) => void) | null;
+  onend: (() => void) | null;
+  onerror: (() => void) | null;
+  start(): void;
+  stop(): void;
+}
+declare global {
+  interface Window {
+    SpeechRecognition: new () => SpeechRecognition;
+    webkitSpeechRecognition: new () => SpeechRecognition;
+  }
+}
+
 const BRIEF_MARKER = "### CREATIVE BRIEF";
 
 function extractBriefContent(messages: ChatMessage[]): string | null {
@@ -25,15 +57,19 @@ export default function ChatInterface() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [interimTranscript, setInterimTranscript] = useState("");
   const [exportStatus, setExportStatus] = useState<
     "idle" | "exporting" | "success" | "error"
   >("idle");
   const [exportUrl, setExportUrl] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [voiceSupported, setVoiceSupported] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const recognitionRef = useRef<SpeechRecognition | null>(null);
   const hasGreeted = useRef(false);
 
   const briefContent = extractBriefContent(messages);
@@ -45,7 +81,71 @@ export default function ChatInterface() {
 
   useEffect(() => {
     scrollToBottom();
-  }, [messages]);
+  }, [messages, interimTranscript]);
+
+  // Check voice support on mount
+  useEffect(() => {
+    setVoiceSupported(
+      typeof window !== "undefined" &&
+        ("SpeechRecognition" in window || "webkitSpeechRecognition" in window)
+    );
+  }, []);
+
+  // Voice recording
+  const startRecording = useCallback(() => {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) return;
+
+    const recognition = new SR();
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.lang = "en-US";
+
+    recognition.onresult = (event: SpeechRecognitionEvent) => {
+      let finalText = "";
+      let interimText = "";
+      for (let i = 0; i < event.results.length; i++) {
+        if (event.results[i].isFinal) {
+          finalText += event.results[i][0].transcript;
+        } else {
+          interimText += event.results[i][0].transcript;
+        }
+      }
+      if (finalText) setInput((prev) => prev + finalText);
+      setInterimTranscript(interimText);
+    };
+
+    recognition.onend = () => {
+      setIsRecording(false);
+      setInterimTranscript("");
+    };
+
+    recognition.onerror = () => {
+      setIsRecording(false);
+      setInterimTranscript("");
+    };
+
+    recognition.start();
+    recognitionRef.current = recognition;
+    setIsRecording(true);
+  }, []);
+
+  const stopRecording = useCallback(() => {
+    if (recognitionRef.current) {
+      recognitionRef.current.stop();
+      recognitionRef.current = null;
+    }
+    setIsRecording(false);
+    setInterimTranscript("");
+  }, []);
+
+  const toggleRecording = () => {
+    if (isRecording) {
+      stopRecording();
+    } else {
+      startRecording();
+    }
+  };
 
   // Trigger initial greeting from the AI
   const sendGreeting = useCallback(async () => {
@@ -93,11 +193,14 @@ export default function ChatInterface() {
     sendGreeting();
   }, [sendGreeting]);
 
-  const sendMessage = async () => {
-    const userText = input.trim();
+  const sendMessage = async (overrideText?: string) => {
+    const userText = (overrideText ?? input).trim();
     if (!userText || isStreaming) return;
 
+    if (isRecording) stopRecording();
     setInput("");
+    setInterimTranscript("");
+
     const updatedMessages: ChatMessage[] = [
       ...messages,
       { role: "user", content: userText },
@@ -111,7 +214,7 @@ export default function ChatInterface() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          messages: updatedMessages.slice(0, -1), // exclude the empty placeholder
+          messages: updatedMessages.slice(0, -1),
         }),
       });
 
@@ -193,15 +296,19 @@ export default function ChatInterface() {
   };
 
   const handleReset = () => {
+    if (isRecording) stopRecording();
     hasGreeted.current = false;
     setMessages([]);
     setInput("");
+    setInterimTranscript("");
     setExportStatus("idle");
     setExportUrl(null);
     setExportError(null);
     setCopied(false);
     sendGreeting();
   };
+
+  const displayInput = input + interimTranscript;
 
   return (
     <div className="flex flex-col h-screen bg-xero-gray">
@@ -236,11 +343,7 @@ export default function ChatInterface() {
           className="text-white/60 hover:text-white text-sm flex items-center gap-1.5 transition-colors"
           title="Start a new brief"
         >
-          <svg
-            viewBox="0 0 20 20"
-            fill="currentColor"
-            className="w-4 h-4"
-          >
+          <svg viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
             <path
               fillRule="evenodd"
               d="M4 2a1 1 0 011 1v2.101a7.002 7.002 0 0111.601 2.566 1 1 0 11-1.885.666A5.002 5.002 0 005.999 7H9a1 1 0 010 2H4a1 1 0 01-1-1V3a1 1 0 011-1zm.008 9.057a1 1 0 011.276.61A5.002 5.002 0 0014.001 13H11a1 1 0 110-2h5a1 1 0 011 1v5a1 1 0 11-2 0v-2.101a7.002 7.002 0 01-11.601-2.566 1 1 0 01.61-1.276z"
@@ -316,39 +419,16 @@ export default function ChatInterface() {
               >
                 {exportStatus === "exporting" ? (
                   <>
-                    <svg
-                      className="w-4 h-4 animate-spin"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                    >
-                      <circle
-                        className="opacity-25"
-                        cx="12"
-                        cy="12"
-                        r="10"
-                        stroke="currentColor"
-                        strokeWidth="4"
-                      />
-                      <path
-                        className="opacity-75"
-                        fill="currentColor"
-                        d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"
-                      />
+                    <svg className="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none">
+                      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
                     </svg>
                     Exporting…
                   </>
                 ) : (
                   <>
-                    <svg
-                      viewBox="0 0 20 20"
-                      fill="currentColor"
-                      className="w-4 h-4"
-                    >
-                      <path
-                        fillRule="evenodd"
-                        d="M3 17a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1zm3.293-7.707a1 1 0 011.414 0L9 10.586V3a1 1 0 112 0v7.586l1.293-1.293a1 1 0 111.414 1.414l-3 3a1 1 0 01-1.414 0l-3-3a1 1 0 010-1.414z"
-                        clipRule="evenodd"
-                      />
+                    <svg viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
+                      <path fillRule="evenodd" d="M3 17a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1zm3.293-7.707a1 1 0 011.414 0L9 10.586V3a1 1 0 112 0v7.586l1.293-1.293a1 1 0 111.414 1.414l-3 3a1 1 0 01-1.414 0l-3-3a1 1 0 010-1.414z" clipRule="evenodd" />
                     </svg>
                     Export to Google Docs
                   </>
@@ -359,7 +439,7 @@ export default function ChatInterface() {
         </div>
       )}
 
-      {/* Export error notice */}
+      {/* Export error */}
       {exportStatus === "error" && exportError && (
         <div className="bg-red-50 border-b border-red-200 px-6 py-2 flex-shrink-0">
           <p className="text-sm text-red-700">
@@ -397,16 +477,67 @@ export default function ChatInterface() {
         </div>
       </main>
 
+      {/* Recording indicator */}
+      {isRecording && (
+        <div className="bg-red-50 border-t border-red-200 px-6 py-2 flex items-center gap-2 flex-shrink-0">
+          <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse" />
+          <span className="text-sm text-red-700 font-medium">Listening…</span>
+          {interimTranscript && (
+            <span className="text-sm text-red-500 italic truncate">
+              {interimTranscript}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Input area */}
       <footer className="bg-white border-t border-xero-border px-4 py-4 flex-shrink-0">
-        <div className="max-w-3xl mx-auto flex gap-3 items-end">
+        <div className="max-w-3xl mx-auto flex gap-2 items-end">
+          {/* Microphone button */}
+          {voiceSupported && (
+            <button
+              onClick={toggleRecording}
+              disabled={isStreaming}
+              title={isRecording ? "Stop recording" : "Speak your answer"}
+              className={`flex-shrink-0 w-11 h-11 rounded-xl flex items-center justify-center transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                isRecording
+                  ? "bg-red-500 hover:bg-red-600 text-white"
+                  : "bg-xero-gray border border-xero-border text-xero-navy hover:bg-xero-light"
+              }`}
+            >
+              {isRecording ? (
+                /* Stop icon */
+                <svg viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
+                  <rect x="4" y="4" width="12" height="12" rx="1" />
+                </svg>
+              ) : (
+                /* Mic icon */
+                <svg viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4">
+                  <path
+                    fillRule="evenodd"
+                    d="M7 4a3 3 0 016 0v4a3 3 0 11-6 0V4zm4 10.93A7.001 7.001 0 0017 8a1 1 0 10-2 0A5 5 0 015 8a1 1 0 00-2 0 7.001 7.001 0 006 6.93V17H6a1 1 0 100 2h8a1 1 0 100-2h-3v-2.07z"
+                    clipRule="evenodd"
+                  />
+                </svg>
+              )}
+            </button>
+          )}
+
           <textarea
             ref={inputRef}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
+            value={displayInput}
+            onChange={(e) => {
+              if (!isRecording) setInput(e.target.value);
+            }}
             onKeyDown={handleKeyDown}
             placeholder={
-              isStreaming ? "Waiting for response…" : "Type your answer…"
+              isStreaming
+                ? "Waiting for response…"
+                : isRecording
+                ? "Speak now — or type…"
+                : voiceSupported
+                ? "Type your answer, or use the mic →"
+                : "Type your answer…"
             }
             disabled={isStreaming}
             rows={1}
@@ -418,9 +549,10 @@ export default function ChatInterface() {
               el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
             }}
           />
+
           <button
-            onClick={sendMessage}
-            disabled={!input.trim() || isStreaming}
+            onClick={() => sendMessage()}
+            disabled={!displayInput.trim() || isStreaming}
             className="flex-shrink-0 w-11 h-11 rounded-xl bg-xero-blue text-white flex items-center justify-center hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
             aria-label="Send message"
           >
@@ -429,8 +561,11 @@ export default function ChatInterface() {
             </svg>
           </button>
         </div>
+
         <p className="max-w-3xl mx-auto mt-2 text-xs text-gray-400 text-center">
-          Press Enter to send · Shift+Enter for new line
+          {voiceSupported
+            ? "Tap the mic to speak · Enter to send · Shift+Enter for new line"
+            : "Press Enter to send · Shift+Enter for new line"}
         </p>
       </footer>
     </div>
