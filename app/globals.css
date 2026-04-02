@@ -1,0 +1,23 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html,
+body {
+  height: 100%;
+  overflow: hidden;
+}
+
+/* Smooth scrolling in the chat window */
+.overflow-y-auto {
+  scroll-behavior: smooth;
+}
+
+/* Prose overrides for the chat bubbles */
+.prose p:first-child {
+  margin-top: 0;
+}
+
+.prose p:last-child {
+  margin-bottom: 0;
+}
